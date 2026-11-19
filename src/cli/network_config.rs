@@ -322,22 +322,59 @@ async fn add_routes(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 async fn get_primary_network_service_name() -> anyhow::Result<String> {
-    use tokio::io::AsyncBufReadExt;
+    for protocol in ["IPv4", "IPv6"] {
+        let global_key = format!("State:/Network/Global/{}", protocol);
+        if let Some(service_id) = scutil_property(&global_key, "PrimaryService").await? {
+            let service_key = format!("Setup:/Network/Service/{}", service_id);
+            if let Some(name) = scutil_property(&service_key, "UserDefinedName").await? {
+                return Ok(name);
+            }
+        }
+    }
 
-    let mut out = Command::new("networksetup")
-        .arg("-listallnetworkservices")
-        .stdout(std::process::Stdio::piped())
-        .spawn()?;
-    let out = out.stdout.take().unwrap();
-    let mut out = tokio::io::BufReader::new(out);
-    let mut buf = String::new();
-    out.read_line(&mut buf).await?;
-    buf.clear();
-    out.read_line(&mut buf).await?;
-    buf.truncate(buf.len() - 1);
-    Ok(buf)
+    anyhow::bail!("no active primary macOS network service with a configured name")
+}
+
+#[cfg(target_os = "macos")]
+async fn scutil_property(key: &str, property: &str) -> anyhow::Result<Option<String>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut scutil = Command::new("/usr/sbin/scutil")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run scutil")?;
+    scutil
+        .stdin
+        .as_mut()
+        .expect("scutil stdin is piped")
+        .write_all(format!("show {}\n", key).as_bytes())
+        .await
+        .context("write scutil command")?;
+    let output = scutil
+        .wait_with_output()
+        .await
+        .context("read scutil output")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "scutil failed to read {} ({}): {}",
+            key,
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        );
+    }
+
+    let stdout = std::str::from_utf8(&output.stdout).context("decode scutil output")?;
+    let prefix = format!("{} : ", property);
+    Ok(stdout
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(&prefix))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned))
 }
 
 #[cfg(not(windows))]
@@ -463,10 +500,11 @@ pub async fn network_config(c: &Config<SocketAddr>) -> anyhow::Result<()> {
     }
 
     // Set DNS.
-    if cfg!(target_os = "macos") && !c.interface.dns.is_empty() {
+    #[cfg(target_os = "macos")]
+    if !c.interface.dns.is_empty() {
         let service_name = get_primary_network_service_name()
             .await
-            .context("get primary networkservice name")?;
+            .context("get primary network service name")?;
         log::info!(
             "setting DNS servers of networkservice {}: {}",
             service_name,
